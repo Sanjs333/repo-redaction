@@ -2766,9 +2766,10 @@ function thWrapInlineRedaction(index, offsets, record, decorate) {
 }
 
 // Temporary geometric masks. Coordinates belong to the starting element, never chat data.
-function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemove, locateAnchor, resolveAnchor }) {
+function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemove, locateAnchor, resolveAnchor, contentSelector = '#chat,.mes_text,.mes_reasoning,.t-shadow-content' }) {
   const entries = new Map(), records = [];
-  const excluded = 'script,style,input,textarea,select,button,summary,a[href],label:has(input,select,textarea),[role=button],[role=tab],[contenteditable=true],[contenteditable=""],[role=textbox],.th-repo,[data-th-redaction-ui],[data-th-redaction-exclude]';
+  const excluded = 'script,style,input,textarea,select,label:has(input,select,textarea),[contenteditable=true],[contenteditable=""],[role=textbox],.code-copy,.th-repo,[data-th-redaction-ui],[data-th-redaction-exclude]';
+  const controls = 'button,summary,a[href],[role=button],[role=tab]';
   const topWin = topDoc.defaultView;
   const dragThreshold = 5;
   let mode = 'text', enabled = false, browsing = false, moving = false, selected = null, outline = null, width = 24, effect = 'block', strength = 8, press = null, gesture = null, draft = null, lineImage = null, paintLayer = null, nextId = 0, destroyed = false;
@@ -2806,11 +2807,18 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
     return true;
   }
   function isExcluded(node) {
-    for (let element = node; element?.nodeType === 1; element = element.getRootNode()?.host) if (element.closest(excluded)) return true;
-    return false;
+    let control = false, content = node.ownerDocument !== topDoc;
+    for (let element = node; element?.nodeType === 1; element = element.getRootNode()?.host) {
+      if (element.closest(excluded)) return true;
+      control ||= !!element.closest(controls);
+      content ||= !!element.closest(contentSelector);
+    }
+    // Rendered cards often use buttons/links for their pictures and text.
+    // They keep normal taps; a real drag may still start a geometric mask.
+    return control && !content;
   }
-  function anchorAt(event) {
-    let element = (event.composedPath?.() ?? [event.target]).find(node => node?.nodeType === 1);
+  function anchorAt(path) {
+    let element = path.find(node => node?.nodeType === 1);
     if (!element || isExcluded(element) || element.tagName === 'IFRAME') return null;
     const win = element.ownerDocument.defaultView;
     while (element && ['inline', 'contents'].includes(win.getComputedStyle(element).display) && !element.matches('img,video,canvas,svg')) element = parent(element);
@@ -2885,7 +2893,7 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
   function shapeClip(record, frame, point) {
     const region = clipping(record.anchor, frame);
     if (!region?.clip) return null;
-    const escape = point ? clipEscape(region, point.x, point.y) : record.clipEscape;
+    const escape = typeof point === 'number' ? point : point ? clipEscape(region, point.x, point.y) : record.clipEscape;
     if (escape < 0) return region.clip;
     if (!intersect(region.clip, geometry(record.anchor, frame).rect)) return null;
     let clip = region.clip;
@@ -2996,9 +3004,18 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
       if (!outline) {
         outline = topDoc.createElement('th-redaction-outline');
         outline.setAttribute('data-th-drawing-selection', '');
-        styles(outline, { all: 'initial', position: 'absolute', 'pointer-events': 'none', 'box-sizing': 'border-box', border: '1px dashed #5d9ae6', background: 'transparent', margin: '0', padding: '0' });
+        styles(outline, { all: 'initial', position: 'absolute', 'z-index': '1', 'pointer-events': 'none', 'box-sizing': 'border-box', border: '1px dashed #5d9ae6', background: 'transparent', margin: '0', padding: '0' });
         paintLayer.append(outline);
+        for (const edge of ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']) {
+          const handle = topDoc.createElement('span');
+          handle.setAttribute('data-th-drawing-resize', edge);
+          styles(handle, { all: 'initial', position: 'absolute', 'pointer-events': 'none', 'box-sizing': 'border-box', width: '8px', height: '8px', border: '1px solid #5d9ae6', background: '#fff', 'border-radius': '2px',
+            left: edge.includes('w') ? '0' : edge.includes('e') ? 'calc(100% - 8px)' : 'calc(50% - 4px)',
+            top: edge.includes('n') ? '0' : edge.includes('s') ? 'calc(100% - 8px)' : 'calc(50% - 4px)' });
+          outline.append(handle);
+        }
       }
+      for (const handle of outline.children) styles(handle, { display: record.mode === 'rect' ? 'block' : 'none' });
       styles(outline, { display: record.pathVisible ? 'block' : 'none', left: record.group.style.left, top: record.group.style.top, width: record.group.style.width, height: record.group.style.height,
         'clip-path': 'inset(' + Math.max(0, localClip.top) / h * 100 + '% ' + Math.max(0, w - localClip.right) / w * 100 + '% ' + Math.max(0, h - localClip.bottom) / h * 100 + '% ' + Math.max(0, localClip.left) / w * 100 + '%)' });
     }
@@ -3012,10 +3029,38 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
   function translate(current, frame) {
     const point = local(current.anchor, current.x, current.y, frame);
     const dx = point.x - current.origin.x, dy = point.y - current.origin.y;
+    if (current.edges) {
+      const { originalStart: start, originalEnd: end, edges } = current;
+      let left = Math.min(start.x, end.x), right = Math.max(start.x, end.x);
+      let top = Math.min(start.y, end.y), bottom = Math.max(start.y, end.y);
+      const { sx, sy } = geometry(current.anchor, frame);
+      const minWidth = Math.min(right - left, 8 / sx), minHeight = Math.min(bottom - top, 8 / sy);
+      if (edges.includes('w')) left = Math.min(right - minWidth, left + dx);
+      if (edges.includes('e')) right = Math.max(left + minWidth, right + dx);
+      if (edges.includes('n')) top = Math.min(bottom - minHeight, top + dy);
+      if (edges.includes('s')) bottom = Math.max(top + minHeight, bottom + dy);
+      current.record.start = { x: left, y: top };
+      current.record.end = { x: right, y: bottom };
+      return;
+    }
     current.record.start = { x: current.originalStart.x + dx, y: current.originalStart.y + dy };
     current.record.end = { x: current.originalEnd.x + dx, y: current.originalEnd.y + dy };
   }
-  function hit(entry, x, y) {
+  function resizeEdges(box, x, y, tolerance) {
+    const left = Math.min(box.x1, box.x2), right = Math.max(box.x1, box.x2);
+    const top = Math.min(box.y1, box.y2), bottom = Math.max(box.y1, box.y2);
+    if (x < left - tolerance || x > right + tolerance || y < top - tolerance || y > bottom + tolerance) return '';
+    // Limit the inner edge band so small masks retain a movable center.
+    const tx = Math.min(tolerance, (right - left) / 3), ty = Math.min(tolerance, (bottom - top) / 3);
+    const horizontal = x <= left + tx ? 'w' : x >= right - tx ? 'e' : '';
+    const vertical = y <= top + ty ? 'n' : y >= bottom - ty ? 's' : '';
+    return vertical + horizontal;
+  }
+  function boxEscape(record, box, frame) {
+    const region = clipping(record.anchor, frame);
+    return Math.max(clipEscape(region, box.x1, box.y1), clipEscape(region, box.x2, box.y2));
+  }
+  function hit(entry, x, y, tolerance = 7) {
     const frame = layout(entry.doc), placement = project(entry, frame);
     if (!placement) return null;
     const candidates = draft?.doc === entry.doc ? [...entry.records, draft] : [...entry.records];
@@ -3023,8 +3068,9 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
       const record = candidates[i];
       if (!record.anchor.isConnected) continue;
       const box = screen(record, frame);
-      let inside;
+      let inside, edges = '';
       if (record.mode === 'rect') {
+        edges = resizeEdges(box, x, y, tolerance);
         inside = x >= Math.min(box.x1, box.x2) && x <= Math.max(box.x1, box.x2) && y >= Math.min(box.y1, box.y2) && y <= Math.max(box.y1, box.y2);
       } else {
         const dx = box.x2 - box.x1, dy = box.y2 - box.y1, length = Math.hypot(dx, dy) || 1;
@@ -3032,11 +3078,11 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
         const across = Math.abs((x - box.x1) * dy - (y - box.y1) * dx) / length;
         inside = along >= -box.width / 2 && along <= length + box.width / 2 && across <= box.width / 2;
       }
-      if (!inside) continue;
+      if (!inside && !edges) continue;
       if (!frame.visible.has(record.anchor)) frame.visible.set(record.anchor, !!record.anchor.getClientRects().length);
       if (!frame.visible.get(record.anchor)) continue;
       const clip = intersect(placement.clip, shapeClip(record, frame));
-      if (clip && x >= clip.left && x <= clip.right && y >= clip.top && y <= clip.bottom) return record;
+      if (clip && x >= clip.left && x <= clip.right && y >= clip.top && y <= clip.bottom) return { record, edges };
     }
     return null;
   }
@@ -3078,7 +3124,7 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
           frame.visible.set(record.anchor, !!record.anchor.getClientRects().length);
         }
         const box = placement && frame.visible.get(record.anchor) ? screen(record, frame) : null;
-        const endpoint = box && record === preview && dragging ? dragging.action === 'move' ? { x: box.x2, y: box.y2 } : dragging : null;
+        const endpoint = box && record === preview && dragging ? dragging.action === 'move' ? boxEscape(record, box, frame) : dragging : null;
         const clip = box ? intersect(placement.clip, shapeClip(record, frame, endpoint)) : null;
         if (clip && bounds.width && bounds.height) entry.measurements.set(record, { clip, box, origin: bounds, placement });
         if (record === preview && record.visible !== !!clip) { record.visible = !!clip; changed = true; }
@@ -3125,21 +3171,37 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
     styles(current.entry.shield, { display: 'none' });
   }
   function begin(entry, event, point, kind, id) {
-    if (!active() || gesture) return;
+    if (!active()) return;
+    let path = event.composedPath?.() ?? [event.target];
+    if (gesture) {
+      // A new press from the same input means the previous release was lost.
+      // Other pointers must not take over an ongoing gesture.
+      if (gesture.kind !== kind || (kind === 'pointer' && gesture.id !== id)) return;
+      const previous = gesture;
+      cancelInput(previous);
+      previous.entry.suppressedClick = null;
+      // After a missed release the old shield may receive this new press.
+      // It is now hidden, so resolve the actual page element underneath it.
+      if (path.includes(previous.entry.shield)) {
+        const target = entry.doc.elementFromPoint(point.clientX, point.clientY);
+        path = target ? [target] : [];
+      }
+    }
     press = null;
     if (moving) {
-      if ((event.composedPath?.() ?? [event.target]).some(node => node?.hasAttribute?.('data-th-redaction-ui'))) return;
-      const record = hit(entry, point.clientX, point.clientY);
+      if (path.some(node => node?.hasAttribute?.('data-th-redaction-ui'))) return;
+      const found = hit(entry, point.clientX, point.clientY, kind === 'touch' ? 14 : 7);
+      const record = found?.record;
       select(record); notify();
       if (!record) return;
       consume(event);
-      press = { doc: entry.doc, entry, anchor: record.anchor, target: event.composedPath?.()[0] ?? event.target, kind, id, action: 'move', record,
+      press = { doc: entry.doc, entry, anchor: record.anchor, target: path[0], kind, id, action: 'move', edges: found.edges, record,
         startX: point.clientX, startY: point.clientY, originalStart: { ...record.start }, originalEnd: { ...record.end }, origin: local(record.anchor, point.clientX, point.clientY) };
       return;
     }
-    const anchor = anchorAt(event); if (!anchor) return;
+    const anchor = anchorAt(path); if (!anchor) return;
     // Until the pointer moves, the page owns the press and any resulting click.
-    press = { doc: entry.doc, entry, anchor, target: event.composedPath?.()[0] ?? event.target, kind, id, startX: point.clientX, startY: point.clientY };
+    press = { doc: entry.doc, entry, anchor, target: path[0], kind, id, startX: point.clientX, startY: point.clientY };
   }
   function startDrag(current) {
     const { entry, anchor, target, kind, id, startX, startY } = current;
@@ -3152,7 +3214,8 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
       current.record = { doc: entry.doc, anchor, start, end: start, mode, effect, strength, clipEscape: -1, width: width / Math.min(scale.sx, scale.sy) };
     }
     gesture = current;
-    styles(entry.shield, { display: 'block', cursor: current.action === 'move' ? 'move' : 'crosshair' });
+    const cursor = current.edges ? ({ n: 'ns', s: 'ns', e: 'ew', w: 'ew', ne: 'nesw', sw: 'nesw', nw: 'nwse', se: 'nwse' }[current.edges] + '-resize') : current.action === 'move' ? 'move' : 'crosshair';
+    styles(entry.shield, { display: 'block', cursor });
     if (kind === 'pointer' && entry.doc.defaultView.PointerEvent) {
       // Capture on the down target, including inside a modal. The shield may
       // be inert or below a page dialog but controls must not steal the drag.
@@ -3175,25 +3238,32 @@ function thCreateDrawingRedactor({ document: topDoc, onChange, onCommit, onRemov
   }
   function finish(event, point, current) {
     if (current === press) {
-      press = null;
-      if (current.action === 'move') {
-        consume(event); current.x = point.clientX; current.y = point.clientY; releaseInput(current);
+      // The release may carry a new endpoint even without a move event.
+      move(event, point, current);
+      if (gesture !== current) {
+        if (press === current) {
+          press = null;
+          if (current.action === 'move') {
+            consume(event); current.x = point.clientX; current.y = point.clientY; releaseInput(current);
+          }
+        }
+        return;
       }
-      return;
-    }
-    move(event, point, current);
+    } else move(event, point, current);
     gesture = null;
     releaseInput(current);
     const record = current.record;
     if (current.action === 'move') {
       translate(current);
       const box = screen(record);
-      record.clipEscape = clipEscape(clipping(record.anchor, layout(record.doc)), box.x2, box.y2);
+      record.clipEscape = boxEscape(record, box, layout(record.doc));
       schedule(current.entry, false, record); notify(); return;
     }
     record.end = local(record.anchor, current.x, current.y);
     const dx = Math.abs(current.x - current.startX), dy = Math.abs(current.y - current.startY);
-    const valid = record.mode === 'line' ? Math.hypot(dx, dy) >= dragThreshold : dx >= dragThreshold && dy >= dragThreshold;
+    // Apply the same distance threshold as activation. Narrow rectangles
+    // must not disappear on release just because one side is below 5px.
+    const valid = Math.hypot(dx, dy) >= dragThreshold && (record.mode === 'line' || (dx >= 1 && dy >= 1));
     if (valid && record.anchor.isConnected) {
       record.clipEscape = clipEscape(clipping(record.anchor, layout(record.doc)), current.x, current.y);
       draft = record; draft.visible = true; schedule(current.entry, false);
@@ -3628,6 +3698,7 @@ function createSelectionRedactor({ document: topDoc, getSettings, saveSettings, 
   });
   const drawing = thCreateDrawingRedactor({
     document: topDoc, onChange: () => syncToolbar(),
+    contentSelector: ['#chat', ...TH_REDACTION_SCOPES].join(','),
     locateAnchor: scopeLocator, resolveAnchor: resolveScope,
     onCommit: id => { history.push(id); lastAppliedId = id; },
     onRemove: id => { const index = history.indexOf(id); if (index !== -1) history.splice(index, 1); if (lastAppliedId === id) lastAppliedId = null; },
@@ -4298,7 +4369,7 @@ function createSelectionRedactor({ document: topDoc, getSettings, saveSettings, 
     const moving = drawing.isMoving();
     moveButton.disabled = tool === 'text' || browsing || (!moving && !drawing.count() && !drawing.hasPending());
     moveButton.setAttribute('aria-pressed', String(moving));
-    moveButton.title = moving ? '固定位置并退出移动' : '移动直线或矩形遮盖';
+    moveButton.title = moving ? '固定位置和大小并退出移动' : '移动遮盖或调整矩形大小';
     if (showing) { thHideThemeSurface(toolbar); toolbarTheme.prepare(); }
     toolbar.style.setProperty('display', visible ? 'flex' : 'none', 'important');
     const touch = hasTouchInput();
@@ -4331,7 +4402,7 @@ function createSelectionRedactor({ document: topDoc, getSettings, saveSettings, 
     const hasSelection = !!pending || activeId !== null || drawing.hasPending();
     thButtonContent(undoButton, hasSelection ? 'eraser' : 'rotate-left', hasSelection ? '取消选区' : '撤销', true);
     undoButton.disabled = !hasSelection && !total; clearButton.disabled = !total;
-    if (tool !== 'text') hint.textContent = browsing ? '滑动页面，切回绘制可继续' : moving ? '拖动遮盖调整，再点四向箭头固定' : drawing.hasPending() ? '预览中，点打码固定' : '拖动预览，点打码固定';
+    if (tool !== 'text') hint.textContent = browsing ? '滑动页面，切回绘制可继续' : moving ? '拖内部移动，拖矩形边角缩放' : drawing.hasPending() ? '预览中，点打码固定' : '拖动预览，点打码固定';
     else if (activeId !== null) hint.textContent = '可恢复这一处遮盖';
     else if (browsing) hint.textContent = pending ? '滑动页面，切回选字可继续' : '原生滑动，点按恢复';
     else if (pending) hint.textContent = '拖动两端圆点微调';
@@ -6588,8 +6659,11 @@ async function it() {
     K?.refresh();
     toastr.info(thSelectionRedactor?.isModeActive() ? '划词打码：已开启' : '划词打码：已关闭，已清除临时遮盖');
   };
-  // Default buttons are declared in the import file. Only bind events here so
-  // Tavern Helper can keep the visibility and list saved in its script editor.
+  // Restore deleted built-in entries without changing saved checks or order.
+  // Missing entries have no saved visibility, so leave them unchecked.
+  appendInexistentScriptButtons(
+    [N, '悬浮控件开关', TH_RULE_TOGGLE_BUTTON, TH_SELECTION_TOGGLE_BUTTON].map(name => ({ name, visible: false })),
+  );
   (
     Q.push(eventOn(getButtonEvent('清除划词打码'), () => thSelectionRedactor?.clear()).stop),
     Q.push(eventOn(getButtonEvent('划词打码模式'), toggleSelection).stop),
